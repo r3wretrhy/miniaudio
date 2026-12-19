@@ -329,6 +329,166 @@ ma_result test_data_converter__resampling_required_input(void)
 
 
 
+/*
+Nearly equal sample rates used to make the linear resampler's low-pass filter unstable. The output then
+grows without bound (f32) or slams into the s16 rails from a quiet input. A normal rate pair such as
+44100 -> 48000 is included so a broken resampler does not pass just by producing silence.
+*/
+ma_result test_linear_resampler__bounded(ma_format format, ma_uint32 order, ma_uint32 rateIn, ma_uint32 rateOut)
+{
+    ma_linear_resampler_config config;
+    ma_linear_resampler resampler;
+    float inF32[1024];
+    float outF32[1024];
+    ma_int16 inS16[1024];
+    ma_int16 outS16[1024];
+    float peakF32;
+    int peakS16;
+    ma_uint32 seed;
+    ma_uint64 totalOut;
+    ma_uint64 wantOut;
+    ma_result result;
+
+    config = ma_linear_resampler_config_init(format, 1, rateIn, rateOut);
+    config.lpfOrder = order;
+
+    result = ma_linear_resampler_init(&config, NULL, &resampler);
+    if (result != MA_SUCCESS) {
+        printf("ERROR: init failed for %s order %u, %u -> %u (%d)\n", (format == ma_format_f32) ? "f32" : "s16", order, rateIn, rateOut, result);
+        return result;
+    }
+
+    peakF32 = 0;
+    peakS16 = 0;
+    seed = 1;
+    totalOut = 0;
+    wantOut = (ma_uint64)rateOut * 2;   /* Two seconds. The unfixed filter has already run away by then. */
+
+    while (totalOut < wantOut) {
+        ma_uint64 frameCountIn;
+        ma_uint64 frameCountOut;
+        ma_uint64 i;
+
+        frameCountIn = 1024;
+        frameCountOut = 1024;
+        if (frameCountOut > wantOut - totalOut) {
+            frameCountOut = wantOut - totalOut;
+        }
+
+        if (format == ma_format_f32) {
+            for (i = 0; i < frameCountIn; i += 1) {
+                seed = seed * 1664525u + 1013904223u;
+                inF32[i] = ((float)(seed >> 8) / 16777216.0f * 2.0f - 1.0f) * 0.9f;
+            }
+            result = ma_linear_resampler_process_pcm_frames(&resampler, inF32, &frameCountIn, outF32, &frameCountOut);
+        } else {
+            for (i = 0; i < frameCountIn; i += 1) {
+                seed = seed * 1664525u + 1013904223u;
+                inS16[i] = (ma_int16)((int)((seed >> 16) % 2001u) - 1000);   /* Quiet noise, about +/- 1000. */
+            }
+            result = ma_linear_resampler_process_pcm_frames(&resampler, inS16, &frameCountIn, outS16, &frameCountOut);
+        }
+
+        if (result != MA_SUCCESS) {
+            printf("ERROR: process failed for %s order %u, %u -> %u (%d)\n", (format == ma_format_f32) ? "f32" : "s16", order, rateIn, rateOut, result);
+            ma_linear_resampler_uninit(&resampler, NULL);
+            return result;
+        }
+
+        if (format == ma_format_f32) {
+            for (i = 0; i < frameCountOut; i += 1) {
+                float a;
+
+                a = outF32[i];
+                if (a < 0) {
+                    a = -a;
+                }
+                if (!(a <= peakF32)) {
+                    peakF32 = a;
+                }
+            }
+        } else {
+            for (i = 0; i < frameCountOut; i += 1) {
+                int a;
+
+                a = (int)outS16[i];
+                if (a < 0) {
+                    a = -a;
+                }
+                if (a > peakS16) {
+                    peakS16 = a;
+                }
+            }
+        }
+
+        totalOut += frameCountOut;
+        if (frameCountIn == 0 && frameCountOut == 0) {
+            break;
+        }
+    }
+
+    ma_linear_resampler_uninit(&resampler, NULL);
+
+    if (format == ma_format_f32) {
+        /* Input peaks at 0.9. A stable low-pass stays near that. The broken one reaches 1e5 and then inf. */
+        if (!(peakF32 <= 4.0f)) {
+            printf("ERROR: f32 peak %g for order %u, %u -> %u\n", (double)peakF32, order, rateIn, rateOut);
+            return MA_ERROR;
+        }
+        printf("f32 order %u %u -> %u peak %g\n", order, rateIn, rateOut, (double)peakF32);
+    } else {
+        /* Input is +/- 1000. The broken Q14 filter rails at 32767. Normal 44100/48000 stays under 2000. */
+        if (peakS16 > 8000) {
+            printf("ERROR: s16 peak %d for order %u, %u -> %u\n", peakS16, order, rateIn, rateOut);
+            return MA_ERROR;
+        }
+        printf("s16 order %u %u -> %u peak %d\n", order, rateIn, rateOut, peakS16);
+    }
+
+    return MA_SUCCESS;
+}
+
+ma_result test_linear_resampler__near_equal_rates_stay_bounded(void)
+{
+    static const ma_uint32 orders[3] = {2, 4, 8};
+    static const ma_uint32 pairs[8][2] = {
+        {48002, 48000},
+        {47999, 48000},
+        {48000, 48002},
+        {48001, 48000},
+        {8000,  8001},
+        {192000, 191999},
+        {44100, 48000},
+        {48000, 44100}
+    };
+    ma_uint32 iOrder;
+    ma_uint32 iPair;
+    ma_bool32 hasError;
+
+    hasError = MA_FALSE;
+    printf("Near-equal rates\n");
+
+    for (iOrder = 0; iOrder < ma_countof(orders); iOrder += 1) {
+        for (iPair = 0; iPair < ma_countof(pairs); iPair += 1) {
+            if (test_linear_resampler__bounded(ma_format_f32, orders[iOrder], pairs[iPair][0], pairs[iPair][1]) != MA_SUCCESS) {
+                hasError = MA_TRUE;
+            }
+            if (test_linear_resampler__bounded(ma_format_s16, orders[iOrder], pairs[iPair][0], pairs[iPair][1]) != MA_SUCCESS) {
+                hasError = MA_TRUE;
+            }
+        }
+    }
+
+    if (hasError) {
+        printf("FAILED\n");
+        return MA_ERROR;
+    }
+
+    printf("PASSED\n");
+    return MA_SUCCESS;
+}
+
+
 ma_result test_data_converter__resampling(void)
 {
     ma_result result;
@@ -366,6 +526,11 @@ int test_entry__data_converter(int argc, char** argv)
         hasError = MA_TRUE;
     }
 #endif
+
+    result = test_linear_resampler__near_equal_rates_stay_bounded();
+    if (result != MA_SUCCESS) {
+        hasError = MA_TRUE;
+    }
 
     result = test_data_converter__resampling();
     if (result != MA_SUCCESS) {
